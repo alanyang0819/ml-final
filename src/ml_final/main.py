@@ -346,7 +346,7 @@ def evaluate_test_set(training_data, test_data, best_by_model):
     return test_scores
 
 
-def plot_results(results, summary, best_by_model, test_scores):
+def plot_results(results, per_fold, summary, best_by_model, test_scores):
     full_data = results[results["fraction"] == max(TRAIN_FRACTIONS)]
 
     print("\nBest setting per model at 100% training data (5-fold CV):")
@@ -410,35 +410,57 @@ def plot_results(results, summary, best_by_model, test_scores):
     )
     plt.show()
 
-    # Show how each model setting changes as more training data is used.
-    fig, axes = plt.subplots(
-        2, 2, figsize=(12, 9), constrained_layout=True, sharey=True
+    # Give each setting its own panel so similar curves do not overlap.
+    setting_rows = [
+        (model_name, setting_label(params))
+        for model_name, param_list in configs.items()
+        for params in param_list
+    ]
+    spread = summary["std_group_auc"].fillna(0)
+    y_min = max(
+        0,
+        float((summary["mean_group_auc"] - spread).min()) - 0.015,
     )
-    for ax, model_name in zip(axes.flat, model_names):
-        model_summary = summary[summary["model"] == model_name]
-        for setting in model_summary["setting"].unique():
-            curve = model_summary[model_summary["setting"] == setting].sort_values(
-                "fraction"
-            )
-            ax.errorbar(
-                curve["fraction"] * 100,
-                curve["mean_group_auc"],
-                yerr=curve["std_group_auc"].fillna(0),
-                marker="o",
-                capsize=3,
-                label=setting,
-            )
+    y_max = min(
+        1,
+        float((summary["mean_group_auc"] + spread).max()) + 0.015,
+    )
+    fig, axes = plt.subplots(
+        len(configs),
+        max(len(param_list) for param_list in configs.values()),
+        figsize=(15, 12),
+        constrained_layout=True,
+        sharex=True,
+        sharey=True,
+    )
+    for ax, (model_name, setting) in zip(axes.flat, setting_rows):
+        curve = summary[
+            (summary["model"] == model_name)
+            & (summary["setting"] == setting)
+        ].sort_values("fraction")
+        ax.errorbar(
+            curve["fraction"] * 100,
+            curve["mean_group_auc"],
+            yerr=curve["std_group_auc"].fillna(0),
+            marker="o",
+            capsize=4,
+            linewidth=1.8,
+            color="steelblue",
+        )
         ax.set(
-            title=model_name,
-            xlabel="Training data used from fold (%)",
+            title=f"{model_name}\n{setting}",
+            xlabel="Training data used (%)",
             xlim=(0, 105),
-            ylim=(0, 1),
+            ylim=(y_min, y_max),
+            xticks=[fraction * 100 for fraction in TRAIN_FRACTIONS],
         )
         ax.grid(alpha=0.3)
-        ax.legend(fontsize=8)
-    axes[0, 0].set_ylabel("Mean identity-group ROC AUC")
-    axes[1, 0].set_ylabel("Mean identity-group ROC AUC")
-    fig.suptitle("Cross-validation learning curves (mean ± 1 SD across folds)")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("Mean identity-group ROC AUC")
+    fig.suptitle(
+        "Learning curves by model setting (mean ± 1 SD across folds; "
+        "shared, zoomed y-axis)"
+    )
     plt.show()
 
     best_by_model = best_by_model.sort_values("mean_group_auc")
@@ -446,6 +468,13 @@ def plot_results(results, summary, best_by_model, test_scores):
         test_scores,
         on=["model", "setting"],
         validate="one_to_one",
+    )
+    cv_fold_scores = per_fold[
+        per_fold["fraction"] == max(TRAIN_FRACTIONS)
+    ].merge(
+        best_by_model[["model", "setting"]],
+        on=["model", "setting"],
+        validate="many_to_one",
     )
     positions = np.arange(len(comparison))
     bar_height = 0.36
@@ -466,6 +495,32 @@ def plot_results(results, summary, best_by_model, test_scores):
         label="Held-out test",
         color="darkorange",
     )
+    for position, row in enumerate(comparison.itertuples(index=False)):
+        fold_values = (
+            cv_fold_scores[
+                (cv_fold_scores["model"] == row.model)
+                & (cv_fold_scores["setting"] == row.setting)
+            ]
+            .sort_values("fold")["mean_group_auc"]
+            .to_numpy()
+        )
+        jitter = np.linspace(
+            -bar_height * 0.25,
+            bar_height * 0.25,
+            len(fold_values),
+        )
+        ax.scatter(
+            fold_values,
+            np.full(len(fold_values), positions[position] - bar_height / 2)
+            + jitter,
+            marker="o",
+            facecolors="white",
+            edgecolors="black",
+            linewidths=1,
+            s=32,
+            zorder=5,
+            label="Individual CV fold scores" if position == 0 else None,
+        )
     ax.set(
         title="CV and held-out test scores for CV-selected settings",
         xlabel="Mean identity-group ROC AUC",
@@ -480,7 +535,35 @@ def plot_results(results, summary, best_by_model, test_scores):
     )
     ax.bar_label(cv_bars, fmt="%.3f", padding=3, fontsize=8)
     ax.bar_label(test_bars, fmt="%.3f", padding=3, fontsize=8)
-    ax.legend()
+    ax.legend(
+        loc="center left",
+        bbox_to_anchor=(1.01, 0.5),
+        frameon=False,
+        fontsize=10,
+    )
+    ax.grid(axis="x", alpha=0.3)
+    plt.show()
+
+    test_plot = test_scores.sort_values("test_group_auc")
+    fig, ax = plt.subplots(figsize=(10, 5), constrained_layout=True)
+    test_bars = ax.barh(
+        test_plot["model"],
+        test_plot["test_group_auc"],
+        color="darkorange",
+    )
+    ax.set(
+        title="Held-out test scores for CV-selected settings",
+        xlabel="Mean identity-group ROC AUC",
+        xlim=(0, 1.08),
+    )
+    ax.set_yticks(
+        np.arange(len(test_plot)),
+        labels=[
+            f"{row.model} ({row.setting})"
+            for row in test_plot.itertuples(index=False)
+        ],
+    )
+    ax.bar_label(test_bars, fmt="%.3f", padding=4)
     ax.grid(axis="x", alpha=0.3)
     plt.show()
 
@@ -504,7 +587,7 @@ def main():
     test_scores = evaluate_test_set(training_data, test_data, best_by_model)
     print("\nCross-validation scores by model, setting, and training size:")
     print(summary.to_string(index=False))
-    plot_results(results, summary, best_by_model, test_scores)
+    plot_results(results, per_fold, summary, best_by_model, test_scores)
 
 
 if __name__ == "__main__":
