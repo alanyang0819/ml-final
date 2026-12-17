@@ -346,7 +346,7 @@ def evaluate_test_set(training_data, test_data, best_by_model):
     return test_scores
 
 
-def plot_results(results, per_fold, summary, best_by_model, test_scores):
+def plot_results(results, summary, best_by_model, test_scores):
     full_data = results[results["fraction"] == max(TRAIN_FRACTIONS)]
 
     print("\nBest setting per model at 100% training data (5-fold CV):")
@@ -464,83 +464,25 @@ def plot_results(results, per_fold, summary, best_by_model, test_scores):
     plt.show()
 
     best_by_model = best_by_model.sort_values("mean_group_auc")
-    comparison = best_by_model.merge(
-        test_scores,
-        on=["model", "setting"],
-        validate="one_to_one",
-    )
-    cv_fold_scores = per_fold[
-        per_fold["fraction"] == max(TRAIN_FRACTIONS)
-    ].merge(
-        best_by_model[["model", "setting"]],
-        on=["model", "setting"],
-        validate="many_to_one",
-    )
-    positions = np.arange(len(comparison))
-    bar_height = 0.36
-    fig, ax = plt.subplots(figsize=(11, 5), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(10, 5), constrained_layout=True)
     cv_bars = ax.barh(
-        positions - bar_height / 2,
-        comparison["mean_group_auc"],
-        height=bar_height,
-        xerr=comparison["std_group_auc"].fillna(0),
-        capsize=3,
-        label="CV mean (±1 SD)",
+        best_by_model["model"],
+        best_by_model["mean_group_auc"],
         color="steelblue",
     )
-    test_bars = ax.barh(
-        positions + bar_height / 2,
-        comparison["test_group_auc"],
-        height=bar_height,
-        label="Held-out test",
-        color="darkorange",
-    )
-    for position, row in enumerate(comparison.itertuples(index=False)):
-        fold_values = (
-            cv_fold_scores[
-                (cv_fold_scores["model"] == row.model)
-                & (cv_fold_scores["setting"] == row.setting)
-            ]
-            .sort_values("fold")["mean_group_auc"]
-            .to_numpy()
-        )
-        jitter = np.linspace(
-            -bar_height * 0.25,
-            bar_height * 0.25,
-            len(fold_values),
-        )
-        ax.scatter(
-            fold_values,
-            np.full(len(fold_values), positions[position] - bar_height / 2)
-            + jitter,
-            marker="o",
-            facecolors="white",
-            edgecolors="black",
-            linewidths=1,
-            s=32,
-            zorder=5,
-            label="Individual CV fold scores" if position == 0 else None,
-        )
     ax.set(
-        title="CV and held-out test scores for CV-selected settings",
+        title="Cross-validation scores for selected settings",
         xlabel="Mean identity-group ROC AUC",
-        xlim=(0, 1.08),
+        xlim=(0, 1),
     )
     ax.set_yticks(
-        positions,
+        np.arange(len(best_by_model)),
         labels=[
             f"{row.model} ({row.setting})"
-            for row in comparison.itertuples(index=False)
+            for row in best_by_model.itertuples(index=False)
         ],
     )
     ax.bar_label(cv_bars, fmt="%.3f", padding=3, fontsize=8)
-    ax.bar_label(test_bars, fmt="%.3f", padding=3, fontsize=8)
-    ax.legend(
-        loc="center left",
-        bbox_to_anchor=(1.01, 0.5),
-        frameon=False,
-        fontsize=10,
-    )
     ax.grid(axis="x", alpha=0.3)
     plt.show()
 
@@ -587,7 +529,7 @@ def main():
     test_scores = evaluate_test_set(training_data, test_data, best_by_model)
     print("\nCross-validation scores by model, setting, and training size:")
     print(summary.to_string(index=False))
-    plot_results(results, per_fold, summary, best_by_model, test_scores)
+    plot_results(results, summary, best_by_model, test_scores)
 
 
 if __name__ == "__main__":
