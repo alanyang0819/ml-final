@@ -1,21 +1,115 @@
-# Model training-size experiment
+# 文字毒性分類模型實驗報告
 
-Run the five-fold cross-validation experiment from the repository root:
+## 一、實驗目的
 
-```sh
+本專案使用文字留言訓練毒性分類模型，並比較不同模型及訓練資料量對
+ROC AUC 表現的影響。實驗以五折交叉驗證評估模型設定，選出各模型的
+最佳設定後，再以獨立保留測試集進行最終評估。
+
+主要程式為 `src/ml_final/main.py`。實驗資料讀取自
+`src/ml_final/data/train.csv`。
+
+## 二、資料與標籤
+
+- 文字欄位：`comment_text`；空值會以空字串取代。
+- 目標欄位：`target`；大於或等於 `0.5` 視為毒性類別（標籤 1），否則為
+  非毒性類別（標籤 0）。
+- 身分欄位：程式使用資料中的 24 個身分標籤欄位，評估各身分群體的
+  分類表現。
+- 資料切分與交叉驗證皆固定亂數種子 `42`，以便重現實驗結果。
+
+## 三、比較的模型與設定
+
+每個模型目前各比較三種超參數設定，共 12 種設定。
+
+| 模型 | 比較設定 |
+|---|---|
+| Naive Bayes | `alpha = 0.1、0.5、1.0` |
+| Logistic Regression | `C = 0.1、1.0、10.0` |
+| Shallow NN | 隱藏層 `(32,)` 或 `(64,)`，搭配 `alpha = 0.0001` 或 `0.001` 的指定組合 |
+| Deep NN | 隱藏層 `(64, 32)` 或 `(64, 32, 16)`，搭配 `alpha = 0.0001` 或 `0.001` 的指定組合 |
+
+Logistic Regression 使用 `class_weight="balanced"`；神經網路使用
+`max_iter=30`、`early_stopping=True`。各設定的完整清單與模型建構方式
+以 `main.py` 中的 `configs` 和 `build_classifier()` 為準。
+
+## 四、實驗流程
+
+### 1. 保留最終測試集
+
+程式先依毒性標籤分層，從完整資料保留 20% 作為 holdout test set。這批
+資料不參與交叉驗證或超參數選擇，只在實驗最後用於評估各模型選出的設定。
+
+### 2. 對其餘資料進行五折交叉驗證
+
+剩餘 80% 資料再依毒性標籤分層切成五折。每一輪使用其中四折作為訓練池，
+另一折作為驗證集；輪流進行五輪，因此每筆訓練資料恰好作為一次驗證資料。
+
+在每一輪中，驗證折固定不變。程式從該輪的四折訓練池取出 10%、25%、50%
+或 100% 的資料，並分別訓練全部 12 種模型設定。各比例依標籤類別分層抽樣，
+且使用巢狀子集：較小比例的樣本會包含在較大比例的樣本內。
+
+例如，假設完整資料有 100 萬筆：
+
+- 約 20 萬筆保留為最終測試集。
+- 約 80 萬筆用於交叉驗證；每輪驗證約 16 萬筆，訓練池約 64 萬筆。
+- 該輪的 25% 訓練比例約為 16 萬筆（四折訓練池的 25%），驗證集仍是約
+  16 萬筆，不會隨訓練比例改變。
+
+比例是相對於「該輪四折訓練池」，而非完整資料集。實際筆數可能因分層抽樣
+與四捨五入略有差異。
+
+### 3. 文字特徵處理與模型訓練
+
+每個 fold、每個訓練資料比例都會重新建立 TF-IDF 詞向量器，並只用該次
+訓練子集進行 `fit`；相同的轉換再套用到該輪驗證資料。這可避免驗證資料
+的文字資訊洩漏到訓練特徵轉換中。
+
+TF-IDF 設定包含 unigram 與 bigram、最多 20,000 個特徵、`min_df=3`、
+小寫化、Unicode accent stripping，以及 sublinear term frequency。
+
+### 4. 依交叉驗證選擇設定
+
+程式先在每個驗證 fold 計算各身分群體的 ROC AUC，再對可計算的群體取平均，
+作為該 fold 的「平均身分群體 ROC AUC」。若某個驗證群體只包含單一毒性
+類別，該群體的 AUC 無法計算，會略過該值。
+
+挑選設定時，只比較各模型在 **100% 訓練資料比例**下的五折平均分數；每個
+模型選出平均分數最高的設定。10%、25%、50% 的結果用於觀察訓練資料量
+對表現的影響，不用於最後的設定挑選。
+
+### 5. 最終 holdout 測試
+
+每個模型選定設定後，程式用完整的 80% 訓練資料重新訓練一次，再於保留的
+20% 測試集評分。測試集不會用來選擇設定。
+
+## 五、執行方式
+
+在專案根目錄執行：
+
+```bash
 uv run ml-final
 ```
 
-The script first reserves a stratified 20% holdout test set. It evaluates all
-configured model settings with five-fold cross-validation on the remaining
-80%, using 10%, 25%, 50%, and 100% of each fold's training split. Smaller
-training subsets are nested within larger ones, and TF-IDF is fit independently
-on each training subset to avoid validation leakage. After CV selects one
-setting per model, each selected model is refit on the full 80% training split
-and scored once on the untouched test set.
+完整實驗包含 5 個 fold、4 種訓練資料比例及 12 種模型設定，合計 240 次
+交叉驗證模型訓練，另外有 4 次最終 holdout 模型訓練。資料量較大時，執行
+可能需要較長時間。
 
-After each fold/training-size batch completes, the script immediately prints
-the validation scores for every model setting and the number of training rows.
-It also plots CV learning curves, per-identity CV performance at the full
-training fraction, and CV-versus-test scores for the selected settings. The
-full run trains 240 CV model fits plus four final holdout-test fits.
+## 六、程式輸出
+
+執行期間，終端機會顯示目前 fold、訓練資料比例、使用筆數及正在訓練的
+模型設定。每完成一個 fold 與訓練比例的組合，程式會立即列印該批設定的
+驗證分數。交叉驗證完成後，還會列印各模型／設定／資料比例的彙整分數、
+各模型選出的最佳設定，以及 holdout test 分數。
+
+程式會依序顯示以下圖表：
+
+1. **身分群體 AUC 熱圖**：每個模型一個子圖，呈現 100% 訓練比例下，不同
+   參數設定在各身分群體的平均五折驗證 AUC。
+2. **Learning curves**：每個模型設定各有一個小圖，橫軸為訓練資料比例，
+   縱軸為平均身分群體 ROC AUC；折線為五折平均，誤差棒為折間一個標準差。
+3. **最佳設定 CV 分數圖**：顯示各模型在 100% 訓練比例下，所選設定的
+   五折平均驗證分數；此圖不顯示標準差或誤差棒。
+4. **Holdout test 分數圖**：顯示各模型 CV 選定設定在保留測試集上的分數。
+
+ROC AUC 越高代表模型排序正類與負類的能力越好；它不是分類正確率。
