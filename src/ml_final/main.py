@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -5,10 +6,17 @@ import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import (
+    average_precision_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.naive_bayes import MultinomialNB
 from sklearn.neural_network import MLPClassifier
+from tqdm.auto import tqdm
 
 
 DATA_PATH = Path(__file__).resolve().parent / "data" / "train.csv"
@@ -16,6 +24,8 @@ RANDOM_STATE = 42
 N_SPLITS = 5
 TRAIN_FRACTIONS = (0.1, 0.25, 0.5, 1.0)
 TEST_FRACTION = 0.2
+CLASSIFICATION_THRESHOLD = 0.5
+METRICS = ("auc", "ap", "precision", "recall", "f1")
 
 identity_cols = [
     "male",
@@ -84,6 +94,7 @@ def build_classifier(model_name, params):
         return MLPClassifier(
             hidden_layer_sizes=params["hidden_layer_sizes"],
             alpha=params["alpha"],
+            batch_size=512,
             max_iter=30,
             early_stopping=True,
             random_state=RANDOM_STATE,
@@ -135,16 +146,48 @@ def split_train_test(data):
     )
 
 
-def mean_identity_group_auc(validation, labels, probabilities):
-    scores = []
+def calculate_metrics(labels, probabilities):
+    predictions = (probabilities >= CLASSIFICATION_THRESHOLD).astype(int)
+    has_both_classes = np.unique(labels).size == 2
+    has_positive = np.any(labels == 1)
+    return {
+        "auc": (
+            roc_auc_score(labels, probabilities) if has_both_classes else np.nan
+        ),
+        "ap": (
+            average_precision_score(labels, probabilities)
+            if has_positive
+            else np.nan
+        ),
+        "precision": precision_score(labels, predictions, zero_division=0),
+        "recall": recall_score(labels, predictions, zero_division=0),
+        "f1": f1_score(labels, predictions, zero_division=0),
+    }
+
+
+def evaluate_metrics(validation, labels, probabilities):
+    overall_metrics = calculate_metrics(labels, probabilities)
+    group_scores = {metric: [] for metric in METRICS}
+    identity_scores = []
     for column in identity_cols:
         values = validation[column].to_numpy(dtype=float)
         group = np.isfinite(values) & (values >= 0.5)
         if np.unique(labels[group]).size == 2:
-            scores.append(roc_auc_score(labels[group], probabilities[group]))
+            metrics = calculate_metrics(labels[group], probabilities[group])
+            for metric in METRICS:
+                group_scores[metric].append(metrics[metric])
         else:
-            scores.append(np.nan)
-    return scores
+            metrics = {metric: np.nan for metric in METRICS}
+        identity_scores.append(metrics)
+
+    averages = {
+        f"mean_group_{metric}": (
+            float(np.nanmean(scores)) if np.isfinite(scores).any() else np.nan
+        )
+        for metric, scores in group_scores.items()
+    }
+    overall = {f"overall_{metric}": value for metric, value in overall_metrics.items()}
+    return {**overall, **averages}, identity_scores
 
 
 def run_cross_validation(data):
@@ -162,116 +205,174 @@ def run_cross_validation(data):
     )
     results = []
 
-    for fold, (train_indices, validation_indices) in enumerate(
-        splitter.split(np.zeros(len(labels)), labels),
-        start=1,
-    ):
-        subsets = nested_stratified_subsets(
-            train_indices,
-            labels,
-            TRAIN_FRACTIONS,
-            RANDOM_STATE + fold,
-        )
-        validation = data.iloc[validation_indices]
-        validation_labels = labels[validation_indices]
-
-        for fraction in sorted(TRAIN_FRACTIONS):
-            fraction_result_start = len(results)
-            subset_indices = subsets[fraction]
-            training = data.iloc[subset_indices]
-            print(
-                f"Fold {fold}/{N_SPLITS}, "
-                f"{fraction:.0%} training data "
-                f"({len(subset_indices):,} rows)"
-            )
-
-            vectorizer = TfidfVectorizer(
-                lowercase=True,
-                strip_accents="unicode",
-                ngram_range=(1, 2),
-                min_df=3,
-                max_features=20_000,
-                sublinear_tf=True,
-            )
-            train_features = vectorizer.fit_transform(training["comment_text"])
-            validation_features = vectorizer.transform(validation["comment_text"])
-
-            for model_name, param_list in configs.items():
-                for params in param_list:
-                    print(
-                        f"Training {model_name} ({setting_label(params)}) "
-                        f"on fold {fold}/{N_SPLITS} at {fraction:.0%} data",
-                        flush=True,
+    with ExitStack() as progress_stack:
+        progress_bars = {}
+        position = 0
+        for model_name, param_list in configs.items():
+            for params in param_list:
+                setting = setting_label(params)
+                progress_bars[(model_name, setting)] = progress_stack.enter_context(
+                    tqdm(
+                        total=N_SPLITS * len(TRAIN_FRACTIONS),
+                        desc=f"{model_name} ({setting})",
+                        position=position,
+                        unit="fit",
+                        dynamic_ncols=True,
                     )
-                    model = build_classifier(model_name, params)
-                    model.fit(train_features, labels[subset_indices])
-                    probabilities = model.predict_proba(validation_features)[:, 1]
-                    group_scores = mean_identity_group_auc(
-                        validation,
-                        validation_labels,
-                        probabilities,
-                    )
+                )
+                position += 1
 
-                    for identity, score in zip(identity_cols, group_scores):
-                        results.append(
-                            {
-                                "fold": fold,
-                                "fraction": fraction,
-                                "train_size": len(subset_indices),
-                                "model": model_name,
-                                "setting": setting_label(params),
-                                "identity": identity,
-                                "group_auc": score,
-                            }
+        for fold, (train_indices, validation_indices) in enumerate(
+            splitter.split(np.zeros(len(labels)), labels),
+            start=1,
+        ):
+            subsets = nested_stratified_subsets(
+                train_indices,
+                labels,
+                TRAIN_FRACTIONS,
+                RANDOM_STATE + fold,
+            )
+            validation = data.iloc[validation_indices]
+            validation_labels = labels[validation_indices]
+
+            for fraction in sorted(TRAIN_FRACTIONS):
+                fraction_result_start = len(results)
+                subset_indices = subsets[fraction]
+                training = data.iloc[subset_indices]
+
+                vectorizer = TfidfVectorizer(
+                    lowercase=True,
+                    strip_accents="unicode",
+                    ngram_range=(1, 2),
+                    min_df=3,
+                    max_features=20_000,
+                    sublinear_tf=True,
+                )
+                train_features = vectorizer.fit_transform(training["comment_text"])
+                validation_features = vectorizer.transform(
+                    validation["comment_text"]
+                )
+
+                for model_name, param_list in configs.items():
+                    for params in param_list:
+                        progress = progress_bars[
+                            (model_name, setting_label(params))
+                        ]
+                        progress.set_postfix(
+                            fold=f"{fold}/{N_SPLITS}",
+                            data=f"{fraction:.0%}",
+                            model=model_name,
+                            setting=setting_label(params),
+                            rows=f"{len(subset_indices):,}",
+                            refresh=True,
+                        )
+                        model = build_classifier(model_name, params)
+                        model.fit(train_features, labels[subset_indices])
+                        probabilities = model.predict_proba(
+                            validation_features
+                        )[:, 1]
+                        aggregate_metrics, group_scores = evaluate_metrics(
+                            validation,
+                            validation_labels,
+                            probabilities,
                         )
 
-            fold_fraction_scores = (
-                pd.DataFrame(results[fraction_result_start:])
-                .groupby(
-                    [
-                        "fold",
-                        "fraction",
-                        "train_size",
-                        "model",
-                        "setting",
-                    ],
-                    as_index=False,
+                        for identity, scores in zip(identity_cols, group_scores):
+                            results.append(
+                                {
+                                    "fold": fold,
+                                    "fraction": fraction,
+                                    "train_size": len(subset_indices),
+                                    "model": model_name,
+                                    "setting": setting_label(params),
+                                    "identity": identity,
+                                    **{
+                                        f"group_{metric}": score
+                                        for metric, score in scores.items()
+                                    },
+                                    **aggregate_metrics,
+                                }
+                            )
+                        progress.update()
+
+                fold_fraction_scores = (
+                    pd.DataFrame(results[fraction_result_start:])
+                    .groupby(
+                        [
+                            "fold",
+                            "fraction",
+                            "train_size",
+                            "model",
+                            "setting",
+                        ],
+                        as_index=False,
+                    )
+                    .agg(
+                        **{
+                            f"mean_group_{metric}": (
+                                f"group_{metric}",
+                                "mean",
+                            )
+                            for metric in METRICS
+                        },
+                        **{
+                            f"overall_{metric}": (
+                                f"overall_{metric}",
+                                "first",
+                            )
+                            for metric in METRICS
+                        },
+                    )
                 )
-                .agg(mean_group_auc=("group_auc", "mean"))
-            )
-            print(
-                f"\nValidation scores after fold {fold}/{N_SPLITS} "
-                f"at {fraction:.0%} training data:",
-                flush=True,
-            )
-            print(
-                fold_fraction_scores.to_string(
-                    index=False,
-                    float_format=lambda score: f"{score:.4f}",
-                ),
-                flush=True,
-            )
+                tqdm.write(
+                    f"\nValidation scores after fold {fold}/{N_SPLITS} "
+                    f"at {fraction:.0%} training data:"
+                )
+                tqdm.write(
+                    fold_fraction_scores.to_string(
+                        index=False,
+                        float_format=lambda score: f"{score:.4f}",
+                    )
+                )
 
     return pd.DataFrame(results)
 
 
 def summarize_folds(results):
+    fold_aggregations = {
+        "train_size": ("train_size", "first"),
+        **{
+            f"mean_group_{metric}": (f"group_{metric}", "mean")
+            for metric in METRICS
+        },
+        **{
+            f"overall_{metric}": (f"overall_{metric}", "first")
+            for metric in METRICS
+        },
+    }
     per_fold = (
         results.groupby(
             ["fold", "fraction", "model", "setting"],
             as_index=False,
         )
-        .agg(
-            mean_group_auc=("group_auc", "mean"),
-            train_size=("train_size", "first"),
-        )
+        .agg(**fold_aggregations)
+    )
+    fold_metric_columns = [
+        *(f"mean_group_{metric}" for metric in METRICS),
+        *(f"overall_{metric}" for metric in METRICS),
+    ]
+    summary_aggregations = {
+        column: (column, "mean") for column in fold_metric_columns
+    }
+    summary_aggregations.update(
+        {
+            f"std_{column.removeprefix('mean_')}": (column, "std")
+            for column in fold_metric_columns
+        }
     )
     summary = (
         per_fold.groupby(["model", "setting", "fraction"], as_index=False)
-        .agg(
-            mean_group_auc=("mean_group_auc", "mean"),
-            std_group_auc=("mean_group_auc", "std"),
-        )
+        .agg(**summary_aggregations)
     )
     return per_fold, summary
 
@@ -316,32 +417,60 @@ def evaluate_test_set(training_data, test_data, best_by_model):
     }
 
     scores = []
-    for row in best_by_model.itertuples(index=False):
-        params = params_by_setting[(row.model, row.setting)]
-        print(
-            f"Training final {row.model} ({row.setting}) "
-            "on the full training split",
-            flush=True,
-        )
-        model = build_classifier(row.model, params)
-        model.fit(train_features, training_labels)
-        probabilities = model.predict_proba(test_features)[:, 1]
-        group_scores = np.asarray(
-            mean_identity_group_auc(test_data, test_labels, probabilities)
-        )
-        valid_scores = group_scores[np.isfinite(group_scores)]
-        scores.append(
-            {
-                "model": row.model,
-                "setting": row.setting,
-                "test_group_auc": (
-                    float(valid_scores.mean()) if len(valid_scores) else np.nan
-                ),
-            }
-        )
+    with ExitStack() as progress_stack:
+        progress_bars = {
+            (row.model, row.setting): progress_stack.enter_context(
+                tqdm(
+                    total=1,
+                    desc=f"Test: {row.model} ({row.setting})",
+                    position=position,
+                    unit="fit",
+                    dynamic_ncols=True,
+                )
+            )
+            for position, row in enumerate(best_by_model.itertuples(index=False))
+        }
+        for row in best_by_model.itertuples(index=False):
+            params = params_by_setting[(row.model, row.setting)]
+            progress = progress_bars[(row.model, row.setting)]
+            progress.set_postfix(
+                model=row.model,
+                setting=row.setting,
+                refresh=True,
+            )
+            model = build_classifier(row.model, params)
+            model.fit(train_features, training_labels)
+            probabilities = model.predict_proba(test_features)[:, 1]
+            aggregate_metrics, _ = evaluate_metrics(
+                test_data,
+                test_labels,
+                probabilities,
+            )
+            scores.append(
+                {
+                    "model": row.model,
+                    "setting": row.setting,
+                    **{
+                        f"test_group_{metric}": aggregate_metrics[
+                            f"mean_group_{metric}"
+                        ]
+                        for metric in METRICS
+                    },
+                    **{
+                        f"test_overall_{metric}": aggregate_metrics[
+                            f"overall_{metric}"
+                        ]
+                        for metric in METRICS
+                    },
+                }
+            )
+            progress.update()
 
     test_scores = pd.DataFrame(scores)
-    print("\nHeld-out test scores for CV-selected settings:")
+    print(
+        "\nHeld-out test metrics for CV-selected settings "
+        f"(classification threshold={CLASSIFICATION_THRESHOLD:.2f}):"
+    )
     print(test_scores.to_string(index=False))
     return test_scores
 
